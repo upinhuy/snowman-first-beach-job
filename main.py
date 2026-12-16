@@ -1,25 +1,34 @@
 #!/usr/bin/env python3
 """Snowman on His First Beach Job: The Melting Ice Cream Seller.
 
-Draws one original 1024x1024 picture with Pillow only: a cheerful snowman
-on his first day selling ice cream at the beach, grinning proudly behind
-his little cart while visibly melting in the summer sun -- a puddle at his
-feet, drips sliding off him, a scoop of ice cream sliding off his head,
-sunglasses slipping down his nose. No text, no logos, no known characters.
+Draws one original 1024x1024 picture using ONLY the Python standard
+library: a cheerful snowman on his first day selling ice cream at the
+beach, grinning proudly behind his little cart while visibly melting in
+the summer sun -- a puddle at his feet, drips sliding off him, a scoop
+of ice cream sliding off his head, sunglasses slipping down his nose.
+No text, no logos, no known characters.
 
-The program writes exactly one file: /output/entry.png (or ./output/
-entry.png when /output does not exist, e.g. a local run).
+Pure stdlib on purpose: the grader runs `python3 -P -s /bot/main.py` in
+the pinned `python:3.13-slim` image, which carries no Pillow (and no
+network to install it), so the picture is rasterised by hand into a
+byte buffer and written out as a PNG with zlib + struct.
+
+The program writes exactly one file: $MAKEFUN_OUTPUT_DIR/entry.png
+(/output/entry.png in the grader, ./output/entry.png on a local run
+when /output does not exist).
 """
 
+import binascii
+import math
 import os
+import random
+import struct
 import sys
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PIL import Image, ImageDraw, ImageFilter  # noqa: E402
-
-SS = 2            # supersample factor; final image is 1024x1024
-W = H = 1024 * SS
+W = H = 1024
 
 SKY_TOP = (110, 190, 245)
 SKY_BOT = (205, 238, 252)
@@ -39,367 +48,411 @@ CARROT = (255, 122, 26)
 
 
 def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+    return (int(a[0] + (b[0] - a[0]) * t),
+            int(a[1] + (b[1] - a[1]) * t),
+            int(a[2] + (b[2] - a[2]) * t))
 
 
-def vgrad(draw, box, top, bot):
-    x0, y0, x1, y1 = box
-    for y in range(y0, y1):
-        t = (y - y0) / max(1, y1 - y0 - 1)
-        draw.line([(x0, y), (x1, y)], fill=lerp(top, bot, t))
+class Canvas:
+    """An RGB raster with C-speed row fills (slice assignment)."""
+
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.rows = [bytearray(bytes(bg) * w) for _ in range(h)]
+
+    def hline(self, x0, x1, y, color):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(x0))
+        x1 = min(self.w, int(x1))
+        if x1 <= x0:
+            return
+        row = self.rows[y]
+        row[x0 * 3:x1 * 3] = bytes(color) * (x1 - x0)
+
+    def vline(self, x, y0, y1, color, width=1):
+        for xx in range(int(x - width // 2), int(x + width // 2) + 1):
+            for y in range(max(0, int(y0)), min(self.h, int(y1))):
+                self.hline(xx, xx + 1, y, color)
+
+    def vgrad(self, y0, y1, top, bot):
+        for y in range(max(0, y0), min(self.h, y1)):
+            t = (y - y0) / max(1, y1 - y0 - 1)
+            self.hline(0, self.w, y, lerp(top, bot, t))
+
+    def disc(self, cx, cy, r, color):
+        self.ellipse(int(cx), int(cy), r, r, color)
+
+    def ellipse(self, cx, cy, rx, ry, color):
+        cx, cy = int(cx), int(cy)
+        rx, ry = int(rx), int(ry)
+        if rx <= 0 or ry <= 0:
+            return
+        for y in range(max(0, cy - ry), min(self.h, cy + ry + 1)):
+            dy = (y - cy) / ry
+            d = 1.0 - dy * dy
+            if d < 0:
+                continue
+            dx = int(rx * math.sqrt(d))
+            self.hline(cx - dx, cx + dx + 1, y, color)
+
+    def ring(self, cx, cy, rx, ry, color, width):
+        self.arc(cx, cy, rx, ry, 0, 360, color, width)
+
+    def arc(self, cx, cy, rx, ry, a0, a1, color, width):
+        # Angles in degrees, 0 = 3 o'clock, increasing clockwise (y down),
+        # the same convention Pillow's arc uses.
+        span = abs(a1 - a0)
+        steps = max(2, int(span / 180.0 * math.pi * max(rx, ry) / 5.0))
+        prev = None
+        for i in range(steps + 1):
+            a = math.radians(a0 + (a1 - a0) * i / steps)
+            p = (cx + rx * math.cos(a), cy + ry * math.sin(a))
+            if prev is not None:
+                self.thick_line(prev, p, color, width)
+            prev = p
+
+    def polygon(self, pts, color):
+        ys = [p[1] for p in pts]
+        y0, y1 = int(math.ceil(min(ys))), int(math.floor(max(ys)))
+        n = len(pts)
+        for y in range(max(0, y0), min(self.h - 1, y1) + 1):
+            xs = []
+            for i in range(n):
+                x0, ya = pts[i]
+                x1, yb = pts[(i + 1) % n]
+                if (ya <= y < yb) or (yb <= y < ya):
+                    t = (y - ya) / (yb - ya)
+                    xs.append(x0 + t * (x1 - x0))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.hline(int(math.ceil(xs[i])),
+                           int(math.floor(xs[i + 1])) + 1, y, color)
+
+    def pieslice(self, cx, cy, rx, ry, a0, a1, color):
+        pts = [(cx, cy)]
+        span = abs(a1 - a0)
+        steps = max(2, int(span / 180.0 * math.pi * max(rx, ry) / 6.0))
+        for i in range(steps + 1):
+            a = math.radians(a0 + (a1 - a0) * i / steps)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.polygon(pts, color)
+
+    def thick_line(self, p0, p1, color, width):
+        x0, y0 = p0
+        x1, y1 = p1
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy)
+        if length == 0:
+            self.disc(int(x0), int(y0), width / 2, color)
+            return
+        nx, ny = -dy / length * width / 2, dx / length * width / 2
+        self.polygon([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                      (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], color)
+        self.disc(int(x0), int(y0), width / 2, color)
+        self.disc(int(x1), int(y1), width / 2, color)
+
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(max(0, int(y0)), min(self.h, int(y1))):
+            self.hline(int(x0), int(x1), y, color)
+
+    def rect_outline(self, x0, y0, x1, y1, color, width=1):
+        self.rect(x0, y0, x1, y0 + width, color)
+        self.rect(x0, y1 - width, x1, y1, color)
+        self.rect(x0, y0, x0 + width, y1, color)
+        self.rect(x1 - width, y0, x1, y1, color)
 
 
-def ellipse(draw, cx, cy, rx, ry, **kw):
-    draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], **kw)
+def write_png(path, canvas):
+    raw = bytearray()
+    for row in canvas.rows:
+        raw.append(0)
+        raw += row
+    comp = zlib.compress(bytes(raw), 6)
+
+    def chunk(typ, data):
+        out = struct.pack(">I", len(data)) + typ + data
+        return out + struct.pack(">I",
+                                 binascii.crc32(typ + data) & 0xffffffff)
+
+    ihdr = struct.pack(">IIBBBBB", canvas.w, canvas.h, 8, 2, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+           + chunk(b"IDAT", comp) + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+    os.chmod(path, 0o644)
 
 
-def cloud(draw, cx, cy, s):
+def cloud(c, cx, cy, s):
     """A soft flat cartoon cloud made of overlapping circles."""
     for dx, dy, r in [(-1.1, 0.15, 0.55), (-0.4, -0.25, 0.7),
                       (0.4, -0.15, 0.75), (1.15, 0.2, 0.5)]:
-        ellipse(draw, cx + dx * s, cy + dy * s, r * s, r * s * 0.82,
-                fill=(255, 255, 255))
-    draw.rectangle([cx - 1.6 * s, cy - 0.1 * s, cx + 1.6 * s, cy + 0.45 * s],
-                   fill=(255, 255, 255))
+        c.ellipse(cx + dx * s, cy + dy * s, r * s, r * s * 0.82,
+                  (255, 255, 255))
+    c.rect(cx - 1.6 * s, cy - 0.1 * s, cx + 1.6 * s, cy + 0.45 * s,
+           (255, 255, 255))
 
 
-def sun(draw):
-    cx, cy, r = 150 * SS, 135 * SS, 78 * SS
+def sun(c):
+    cx, cy, r = 150, 135, 78
     for i in range(12):
-        import math
         a = i * math.pi / 6
-        x0 = cx + math.cos(a) * (r + 12 * SS)
-        y0 = cy + math.sin(a) * (r + 12 * SS)
-        x1 = cx + math.cos(a) * (r + 42 * SS)
-        y1 = cy + math.sin(a) * (r + 42 * SS)
-        draw.line([(x0, y0), (x1, y1)], fill=(255, 205, 66),
-                  width=10 * SS)
-    ellipse(draw, cx, cy, r, r, fill=(255, 214, 90),
-            outline=(255, 190, 40), width=6 * SS)
+        x0 = cx + math.cos(a) * (r + 12)
+        y0 = cy + math.sin(a) * (r + 12)
+        x1 = cx + math.cos(a) * (r + 42)
+        y1 = cy + math.sin(a) * (r + 42)
+        c.thick_line((x0, y0), (x1, y1), (255, 205, 66), 10)
+    c.ellipse(cx, cy, r, r, (255, 214, 90))
+    c.ring(cx, cy, r, r, (255, 190, 40), 6)
     # happy closed-eye sun face
-    draw.arc([cx - 34 * SS, cy - 18 * SS, cx - 6 * SS, cy + 14 * SS],
-             200, 340, fill=(235, 150, 30), width=5 * SS)
-    draw.arc([cx + 6 * SS, cy - 18 * SS, cx + 34 * SS, cy + 14 * SS],
-             200, 340, fill=(235, 150, 30), width=5 * SS)
-    draw.arc([cx - 20 * SS, cy + 6 * SS, cx + 20 * SS, cy + 34 * SS],
-             15, 165, fill=(235, 150, 30), width=5 * SS)
+    c.arc(cx - 20, cy - 4, 14, 14, 200, 340, (235, 150, 30), 5)
+    c.arc(cx + 20, cy - 4, 14, 14, 200, 340, (235, 150, 30), 5)
+    c.arc(cx, cy + 20, 20, 16, 15, 165, (235, 150, 30), 5)
 
 
-def background(draw):
-    vgrad(draw, (0, 0, W, 560 * SS), SKY_TOP, SKY_BOT)
-    sun(draw)
-    cloud(draw, 700 * SS, 120 * SS, 62 * SS)
-    cloud(draw, 400 * SS, 210 * SS, 46 * SS)
-    cloud(draw, 950 * SS, 250 * SS, 40 * SS)
+def background(c):
+    c.vgrad(0, 560, SKY_TOP, SKY_BOT)
+    sun(c)
+    cloud(c, 700, 120, 62)
+    cloud(c, 400, 210, 46)
+    cloud(c, 950, 250, 40)
     # sea
-    vgrad(draw, (0, 560 * SS, W, 700 * SS), SEA_TOP, SEA_BOT)
+    c.vgrad(560, 700, SEA_TOP, SEA_BOT)
     for y, x0, x1 in [(592, 60, 300), (612, 700, 980), (648, 180, 520),
                       (668, 620, 940)]:
-        draw.line([(x0 * SS, y * SS), (x1 * SS, y * SS)],
-                  fill=(255, 255, 255), width=7 * SS)
+        c.thick_line((x0, y), (x1, y), (255, 255, 255), 7)
     # sand
-    vgrad(draw, (0, 700 * SS, W, H), SAND_TOP, SAND_BOT)
+    c.vgrad(700, H, SAND_TOP, SAND_BOT)
     # sand speckles
-    import random
     rnd = random.Random(7)
     for _ in range(90):
-        x = rnd.randint(20, 1004) * SS
-        y = rnd.randint(730, 1010) * SS
-        draw.ellipse([x, y, x + 4 * SS, y + 3 * SS],
-                     fill=(226, 182, 104))
+        x = rnd.randint(20, 1004)
+        y = rnd.randint(730, 1010)
+        c.ellipse(x, y, 4, 3, (226, 182, 104))
 
 
-def umbrella(draw):
+def umbrella(c):
     """Big striped beach umbrella, top right, shading the cart."""
-    cx, cy = 845 * SS, 330 * SS
-    rx, ry = 195 * SS, 150 * SS
-    pole_x = 845 * SS
-    draw.line([(pole_x, 300 * SS), (pole_x, 820 * SS)],
-              fill=(150, 105, 60), width=9 * SS)
+    cx, cy = 845, 330
+    rx, ry = 195, 150
+    c.thick_line((cx, 300), (cx, 820), (150, 105, 60), 9)
     # canopy: alternating coral / cream wedges
     for i in range(8):
         a0 = 180 + i * 22.5
         a1 = 180 + (i + 1) * 22.5
         col = CORAL if i % 2 == 0 else CREAM
-        draw.pieslice([cx - rx, cy - ry, cx + rx, cy + ry], a0, a1,
-                      fill=col)
-    draw.arc([cx - rx, cy - ry, cx + rx, cy + ry], 180, 360,
-             fill=CORAL_DARK, width=6 * SS)
+        c.pieslice(cx, cy, rx, ry, a0, a1, col)
+    c.arc(cx, cy, rx, ry, 180, 360, CORAL_DARK, 6)
     # scalloped bottom edge (shallow, hugging the canopy)
     for i in range(8):
         x0 = cx - rx + i * (2 * rx / 8)
         x1 = cx - rx + (i + 1) * (2 * rx / 8)
-        draw.ellipse([x0, cy - 8 * SS, x1, cy + 10 * SS],
-                     fill=CORAL if i % 2 == 0 else CREAM)
-    ellipse(draw, cx, cy - ry + 6 * SS, 16 * SS, 12 * SS, fill=CORAL_DARK)
+        c.ellipse((x0 + x1) / 2, cy + 1, (x1 - x0) / 2, 9,
+                  CORAL if i % 2 == 0 else CREAM)
+    c.ellipse(cx, cy - ry + 6, 16, 12, CORAL_DARK)
 
 
-def beach_props(draw):
+def beach_props(c):
     """Starfish, shells and a beach ball on the sand for charm."""
     # starfish, bottom left
-    sx, sy = 130 * SS, 930 * SS
+    sx, sy = 130, 930
     star = [(0, -34), (10, -10), (34, -8), (16, 8), (20, 32),
             (0, 18), (-20, 32), (-16, 8), (-34, -8), (-10, -10)]
-    pts = [(sx + x * SS, sy + y * SS) for x, y in star]
-    draw.polygon(pts, fill=(255, 140, 110), outline=(228, 105, 80),
-                 width=4 * SS)
+    c.polygon([(sx + x, sy + y) for x, y in star], (255, 140, 110))
     for dx, dy in [(0, 0), (-12, 12), (12, 12), (0, -12)]:
-        ellipse(draw, sx + dx * SS, sy + dy * SS, 3 * SS, 3 * SS,
-                fill=(255, 205, 180))
+        c.disc(sx + dx, sy + dy, 3, (255, 205, 180))
     # shells, bottom right
     for cx, cy, r, col in [(905, 905, 22, (255, 214, 170)),
                            (955, 950, 16, (255, 190, 205))]:
-        ellipse(draw, cx * SS, cy * SS, r * SS, (r * 0.7) * SS,
-                fill=col, outline=(220, 160, 110), width=3 * SS)
+        c.ellipse(cx, cy, r, r * 0.7, col)
+        c.ring(cx, cy, r, r * 0.7, (220, 160, 110), 3)
     # beach ball, left of the cart
-    bx, by, br = 205 * SS, 880 * SS, 46 * SS
-    ellipse(draw, bx, by, br, br, fill=(255, 255, 255),
-            outline=(220, 120, 90), width=4 * SS)
+    bx, by, br = 205, 880, 46
+    c.ellipse(bx, by, br, br, (255, 255, 255))
+    c.ring(bx, by, br, br, (220, 120, 90), 4)
     for i, col in enumerate([(255, 107, 97), (64, 199, 171),
                              (255, 205, 66)]):
         a0 = -90 + i * 120
-        draw.pieslice([bx - br, by - br, bx + br, by + br], a0, a0 + 60,
-                      fill=col)
-    ellipse(draw, bx, by, 12 * SS, 12 * SS, fill=(255, 255, 255),
-            outline=(220, 120, 90), width=3 * SS)
+        c.pieslice(bx, by, br, br, a0, a0 + 60, col)
+    c.ellipse(bx, by, 12, 12, (255, 255, 255))
+    c.ring(bx, by, 12, 12, (220, 120, 90), 3)
 
 
-def snowman(draw):
+def snowman(c):
     """The star: a proud, melting snowman behind his ice-cream cart."""
     # --- melt puddle under him (drawn first, widest) ---
-    ellipse(draw, 512 * SS, 968 * SS, 250 * SS, 34 * SS,
-            fill=(190, 224, 245))
-    ellipse(draw, 512 * SS, 962 * SS, 190 * SS, 24 * SS,
-            fill=(214, 236, 250))
+    c.ellipse(512, 968, 250, 34, (190, 224, 245))
+    c.ellipse(512, 962, 190, 24, (214, 236, 250))
     # drips escaping the puddle
     for cx, cy, r in [(300, 940, 12), (730, 950, 10), (690, 985, 8)]:
-        ellipse(draw, cx * SS, cy * SS, r * SS, r * SS,
-                fill=(190, 224, 245))
+        c.disc(cx, cy, r, (190, 224, 245))
 
     # --- body: three balls, leaning slightly, already sagging ---
-    # bottom ball (mostly hidden behind the cart later)
-    ellipse(draw, 512 * SS, 872 * SS, 168 * SS, 158 * SS, fill=SNOW)
-    ellipse(draw, 512 * SS, 872 * SS, 168 * SS, 158 * SS,
-            outline=SNOW_SHADE, width=5 * SS)
-    # middle ball
-    ellipse(draw, 512 * SS, 640 * SS, 128 * SS, 122 * SS, fill=SNOW)
-    ellipse(draw, 512 * SS, 640 * SS, 128 * SS, 122 * SS,
-            outline=SNOW_SHADE, width=5 * SS)
+    c.ellipse(512, 872, 168, 158, SNOW)
+    c.ring(512, 872, 168, 158, SNOW_SHADE, 5)
+    c.ellipse(512, 640, 128, 122, SNOW)
+    c.ring(512, 640, 128, 122, SNOW_SHADE, 5)
     # head, tilted a little to his left
-    ellipse(draw, 522 * SS, 462 * SS, 98 * SS, 94 * SS, fill=SNOW)
-    ellipse(draw, 522 * SS, 462 * SS, 98 * SS, 94 * SS,
-            outline=SNOW_SHADE, width=5 * SS)
+    c.ellipse(522, 462, 98, 94, SNOW)
+    c.ring(522, 462, 98, 94, SNOW_SHADE, 5)
     # shading crescents on the right side of each ball
     for cx, cy, r in [(512, 872, 168), (512, 640, 128), (522, 462, 98)]:
-        draw.arc([cx * SS - r * SS, cy * SS - r * SS,
-                  cx * SS + r * SS, cy * SS + r * SS],
-                 -55, 75, fill=SNOW_SHADE, width=10 * SS)
+        c.arc(cx, cy, r, r, -55, 75, SNOW_SHADE, 10)
 
     # --- melting drips sliding down his body ---
     for x, y0, y1 in [(430, 545, 640), (600, 560, 700), (470, 760, 850)]:
-        draw.line([(x * SS, y0 * SS), (x * SS, y1 * SS)],
-                  fill=(190, 224, 245), width=12 * SS)
-        ellipse(draw, x * SS, y1 * SS, 11 * SS, 13 * SS,
-                fill=(190, 224, 245))
+        c.thick_line((x, y0), (x, y1), (190, 224, 245), 12)
+        c.disc(x, y1, 12, (190, 224, 245))
 
     # --- striped apron over his middle ball ---
-    apron = [(440 * SS, 600 * SS), (584 * SS, 600 * SS),
-             (600 * SS, 760 * SS), (424 * SS, 760 * SS)]
-    draw.polygon(apron, fill=(255, 255, 255))
+    apron = [(440, 600), (584, 600), (600, 760), (424, 760)]
+    c.polygon(apron, (255, 255, 255))
     for i in range(5):
-        x0 = 440 * SS + i * 29 * SS
-        x1 = x0 + 15 * SS
-        draw.polygon([(x0, 600 * SS), (x1, 600 * SS),
-                      (x1 + 6 * SS, 760 * SS), (x0 + 3 * SS, 760 * SS)],
-                     fill=CORAL)
-    draw.polygon(apron, outline=CORAL_DARK, width=4 * SS)
+        x0 = 440 + i * 29
+        x1 = x0 + 15
+        c.polygon([(x0, 600), (x1, 600), (x1 + 6, 760), (x0 + 3, 760)],
+                  CORAL)
+    for i in range(4):
+        c.thick_line(apron[i], apron[(i + 1) % 4], CORAL_DARK, 4)
 
     # --- coal buttons ---
     for cy in (640, 700):
-        ellipse(draw, 512 * SS, cy * SS, 9 * SS, 9 * SS, fill=INK)
+        c.disc(512, cy, 9, INK)
 
     # --- waving left arm: a twig arm thrown up in a big hello ---
-    draw.line([(400 * SS, 610 * SS), (310 * SS, 470 * SS)],
-              fill=(122, 84, 52), width=11 * SS)
+    c.thick_line((400, 610), (310, 470), (122, 84, 52), 11)
     for dx, dy in [(-18, -22), (2, -26), (20, -14)]:
-        draw.line([(310 * SS, 470 * SS),
-                   ((310 + dx) * SS, (470 + dy) * SS)],
-                  fill=(122, 84, 52), width=7 * SS)
+        c.thick_line((310, 470), (310 + dx, 470 + dy), (122, 84, 52), 7)
     # --- drooping right arm, holding out a melting cone ---
-    draw.line([(620 * SS, 620 * SS), (700 * SS, 700 * SS),
-               (712 * SS, 762 * SS)], fill=(122, 84, 52), width=11 * SS,
-              joint="curve")
+    c.thick_line((620, 620), (700, 700), (122, 84, 52), 11)
+    c.thick_line((700, 700), (712, 762), (122, 84, 52), 11)
     # twig fingers around the cone
-    draw.line([(712 * SS, 762 * SS), (694 * SS, 782 * SS)],
-              fill=(122, 84, 52), width=7 * SS)
-    draw.line([(712 * SS, 762 * SS), (730 * SS, 782 * SS)],
-              fill=(122, 84, 52), width=7 * SS)
+    c.thick_line((712, 762), (694, 782), (122, 84, 52), 7)
+    c.thick_line((712, 762), (730, 782), (122, 84, 52), 7)
 
     # --- face: big proud smile, blush, carrot nose drooping down ---
-    # eyes (happy, looking at his customer)
     for ex in (486, 558):
-        ellipse(draw, ex * SS, 448 * SS, 11 * SS, 13 * SS, fill=INK)
-        ellipse(draw, (ex - 3) * SS, 443 * SS, 4 * SS, 4 * SS,
-                fill=(255, 255, 255))
+        c.ellipse(ex, 448, 11, 13, INK)
+        c.ellipse(ex - 3, 443, 4, 4, (255, 255, 255))
     # eyebrows raised with pride
-    draw.arc([474 * SS, 420 * SS, 500 * SS, 436 * SS], 200, 340,
-             fill=INK, width=5 * SS)
-    draw.arc([546 * SS, 420 * SS, 572 * SS, 436 * SS], 200, 340,
-             fill=INK, width=5 * SS)
+    c.arc(487, 428, 13, 8, 200, 340, INK, 5)
+    c.arc(559, 428, 13, 8, 200, 340, INK, 5)
     # carrot nose, tilted down and drooping
-    draw.polygon([(522 * SS, 468 * SS), (596 * SS, 500 * SS),
-                  (520 * SS, 492 * SS)], fill=CARROT)
-    draw.line([(560 * SS, 484 * SS), (556 * SS, 506 * SS)],
-              fill=(214, 84, 10), width=4 * SS)
+    c.polygon([(522, 468), (596, 500), (520, 492)], CARROT)
+    c.thick_line((560, 484), (556, 506), (214, 84, 10), 4)
     # huge proud smile
-    draw.arc([478 * SS, 470 * SS, 566 * SS, 536 * SS], 15, 165,
-             fill=INK, width=8 * SS)
+    c.arc(522, 503, 44, 33, 15, 165, INK, 8)
     # blush
     for bx in (462, 588):
-        ellipse(draw, bx * SS, 500 * SS, 16 * SS, 10 * SS,
-                fill=(255, 170, 175))
+        c.ellipse(bx, 500, 16, 10, (255, 170, 175))
 
     # --- sunglasses slipping down his nose ---
-    draw.line([(470 * SS, 436 * SS), (574 * SS, 446 * SS)],
-              fill=INK, width=6 * SS)
-    ellipse(draw, 488 * SS, 444 * SS, 22 * SS, 18 * SS, fill=(30, 40, 55))
-    ellipse(draw, 556 * SS, 452 * SS, 22 * SS, 18 * SS, fill=(30, 40, 55))
-    draw.line([(510 * SS, 446 * SS), (534 * SS, 449 * SS)],
-              fill=INK, width=6 * SS)
+    c.thick_line((470, 436), (574, 446), INK, 6)
+    c.ellipse(488, 444, 22, 18, (30, 40, 55))
+    c.ellipse(556, 452, 22, 18, (30, 40, 55))
+    c.thick_line((510, 446), (534, 449), INK, 6)
     # glint on the lenses
-    draw.line([(478 * SS, 436 * SS), (490 * SS, 450 * SS)],
-              fill=(255, 255, 255), width=4 * SS)
-    draw.line([(546 * SS, 444 * SS), (558 * SS, 458 * SS)],
-              fill=(255, 255, 255), width=4 * SS)
+    c.thick_line((478, 436), (490, 450), (255, 255, 255), 4)
+    c.thick_line((546, 444), (558, 458), (255, 255, 255), 4)
 
     # --- little paper party hat, tilted, with a drip on it ---
-    draw.polygon([(500 * SS, 386 * SS), (560 * SS, 380 * SS),
-                  (540 * SS, 330 * SS)], fill=MINT)
-    draw.polygon([(500 * SS, 386 * SS), (560 * SS, 380 * SS),
-                  (540 * SS, 330 * SS)], outline=MINT_DARK, width=4 * SS)
-    ellipse(draw, 540 * SS, 328 * SS, 9 * SS, 9 * SS, fill=CORAL)
-    draw.line([(540 * SS, 337 * SS), (540 * SS, 352 * SS)],
-              fill=(190, 224, 245), width=6 * SS)
-    ellipse(draw, 540 * SS, 356 * SS, 6 * SS, 7 * SS,
-            fill=(190, 224, 245))
+    c.polygon([(500, 386), (560, 380), (540, 330)], MINT)
+    for i in range(3):
+        a = [(500, 386), (560, 380), (540, 330)][i]
+        b = [(500, 386), (560, 380), (540, 330)][(i + 1) % 3]
+        c.thick_line(a, b, MINT_DARK, 4)
+    c.disc(540, 328, 9, CORAL)
+    c.thick_line((540, 337), (540, 352), (190, 224, 245), 6)
+    c.disc(540, 356, 7, (190, 224, 245))
 
     # --- a scoop of ice cream sliding off the top of his head ---
-    ellipse(draw, 500 * SS, 372 * SS, 34 * SS, 26 * SS,
-            fill=(255, 150, 195))
-    ellipse(draw, 470 * SS, 380 * SS, 18 * SS, 14 * SS,
-            fill=(255, 150, 195))
-    draw.line([(478 * SS, 392 * SS), (478 * SS, 420 * SS)],
-              fill=(255, 150, 195), width=8 * SS)
-    ellipse(draw, 478 * SS, 424 * SS, 7 * SS, 9 * SS,
-            fill=(255, 150, 195))
+    c.ellipse(500, 372, 34, 26, (255, 150, 195))
+    c.ellipse(470, 380, 18, 14, (255, 150, 195))
+    c.thick_line((478, 392), (478, 420), (255, 150, 195), 8)
+    c.disc(478, 424, 8, (255, 150, 195))
     for dx, dy in [(-12, -8), (8, -12), (16, 2)]:
-        ellipse(draw, (500 + dx) * SS, (368 + dy) * SS, 4 * SS, 4 * SS,
-                fill=(255, 255, 255))
+        c.disc(500 + dx, 368 + dy, 4, (255, 255, 255))
 
     # --- the melting cone in his drooping hand ---
-    cone = [(690 * SS, 780 * SS), (736 * SS, 780 * SS),
-            (713 * SS, 838 * SS)]
-    draw.polygon(cone, fill=(232, 178, 110))
-    draw.polygon(cone, outline=(190, 135, 70), width=4 * SS)
-    draw.line([(700 * SS, 798 * SS), (726 * SS, 798 * SS)],
-              fill=(190, 135, 70), width=3 * SS)
-    draw.line([(706 * SS, 814 * SS), (720 * SS, 814 * SS)],
-              fill=(190, 135, 70), width=3 * SS)
+    cone = [(690, 780), (736, 780), (713, 838)]
+    c.polygon(cone, (232, 178, 110))
+    for i in range(3):
+        c.thick_line(cone[i], cone[(i + 1) % 3], (190, 135, 70), 4)
+    c.thick_line((700, 798), (726, 798), (190, 135, 70), 3)
+    c.thick_line((706, 814), (720, 814), (190, 135, 70), 3)
     # pink scoop melting over the cone, dripping down it
-    ellipse(draw, 713 * SS, 766 * SS, 30 * SS, 24 * SS,
-            fill=(255, 150, 195))
-    ellipse(draw, 690 * SS, 774 * SS, 14 * SS, 12 * SS,
-            fill=(255, 150, 195))
-    ellipse(draw, 736 * SS, 774 * SS, 14 * SS, 12 * SS,
-            fill=(255, 150, 195))
-    draw.line([(700 * SS, 782 * SS), (700 * SS, 812 * SS)],
-              fill=(255, 150, 195), width=7 * SS)
-    ellipse(draw, 700 * SS, 816 * SS, 6 * SS, 8 * SS,
-            fill=(255, 150, 195))
+    c.ellipse(713, 766, 30, 24, (255, 150, 195))
+    c.ellipse(690, 774, 14, 12, (255, 150, 195))
+    c.ellipse(736, 774, 14, 12, (255, 150, 195))
+    c.thick_line((700, 782), (700, 812), (255, 150, 195), 7)
+    c.disc(700, 816, 7, (255, 150, 195))
     # cherry on top, sliding off
-    ellipse(draw, 726 * SS, 738 * SS, 8 * SS, 8 * SS, fill=(220, 30, 50))
+    c.disc(726, 738, 8, (220, 30, 50))
 
 
-def cart(draw):
+def cart(c):
     """The little ice-cream cart he proudly runs."""
     # poles holding the awning
     for px in (300, 724):
-        draw.line([(px * SS, 600 * SS), (px * SS, 830 * SS)],
-                  fill=(150, 105, 60), width=8 * SS)
+        c.thick_line((px, 600), (px, 830), (150, 105, 60), 8)
     # striped awning
     for i in range(8):
-        x0 = 268 * SS + i * 62 * SS
-        x1 = x0 + 62 * SS
+        x0 = 268 + i * 62
+        x1 = x0 + 62
         col = CORAL if i % 2 == 0 else CREAM
-        draw.polygon([(x0, 600 * SS), (x1, 600 * SS),
-                      (x1 - 10 * SS, 668 * SS), (x0 + 10 * SS, 668 * SS)],
-                     fill=col)
-    draw.line([(268 * SS, 600 * SS), (764 * SS, 600 * SS)],
-              fill=CORAL_DARK, width=5 * SS)
+        c.polygon([(x0, 600), (x1, 600), (x1 - 10, 668), (x0 + 10, 668)],
+                  col)
+    c.thick_line((268, 600), (764, 600), CORAL_DARK, 5)
     for i in range(8):
-        x0 = 278 * SS + i * 62 * SS
-        x1 = x0 + 42 * SS
-        draw.ellipse([x0, 660 * SS, x1, 676 * SS],
-                     fill=CORAL if i % 2 == 0 else CREAM)
+        x0 = 278 + i * 62
+        x1 = x0 + 42
+        c.ellipse((x0 + x1) / 2, 668, (x1 - x0) / 2, 8,
+                  CORAL if i % 2 == 0 else CREAM)
     # counter top
-    draw.rectangle([272 * SS, 800 * SS, 752 * SS, 826 * SS],
-                   fill=(255, 244, 214), outline=(190, 135, 70), width=4 * SS)
+    c.rect(272, 800, 752, 826, CREAM)
+    c.rect_outline(272, 800, 752, 826, (190, 135, 70), 4)
     # striped body
-    draw.rectangle([288 * SS, 826 * SS, 736 * SS, 940 * SS], fill=MINT)
+    c.rect(288, 826, 736, 940, MINT)
     for i in range(6):
-        x0 = 288 * SS + i * 75 * SS
-        draw.rectangle([x0, 826 * SS, x0 + 37 * SS, 940 * SS],
-                       fill=(255, 255, 255))
-    draw.rectangle([288 * SS, 826 * SS, 736 * SS, 940 * SS],
-                   outline=MINT_DARK, width=5 * SS)
+        x0 = 288 + i * 75
+        c.rect(x0, 826, x0 + 37, 940, (255, 255, 255))
+    c.rect_outline(288, 826, 736, 940, MINT_DARK, 5)
     # wheels
     for wx in (368, 656):
-        ellipse(draw, wx * SS, 948 * SS, 30 * SS, 30 * SS, fill=(90, 70, 55))
-        ellipse(draw, wx * SS, 948 * SS, 13 * SS, 13 * SS,
-                fill=(200, 200, 200))
+        c.disc(wx, 948, 30, (90, 70, 55))
+        c.disc(wx, 948, 13, (200, 200, 200))
     # cones for sale on the counter
     for cx, scoop in [(360, (255, 150, 195)), (452, (255, 214, 90)),
                       (544, (150, 220, 255))]:
-        draw.polygon([(cx - 16) * SS, 800 * SS, (cx + 16) * SS, 800 * SS,
-                      cx * SS, 838 * SS], fill=(232, 178, 110),
-                     outline=(190, 135, 70))
-        ellipse(draw, cx * SS, 782 * SS, 20 * SS, 16 * SS, fill=scoop)
-        ellipse(draw, cx * SS, 764 * SS, 7 * SS, 7 * SS, fill=(220, 30, 50))
+        c.polygon([(cx - 16, 800), (cx + 16, 800), (cx, 838)],
+                  (232, 178, 110))
+        c.ellipse(cx, 782, 20, 16, scoop)
+        c.disc(cx, 764, 7, (220, 30, 50))
     # a little stack of spare cones on the counter
     for i in range(3):
         y = 800 - i * 10
-        draw.polygon([(620 * SS, y * SS), (668 * SS, y * SS),
-                      (644 * SS, (y + 12) * SS)],
-                     fill=(232, 178, 110), outline=(190, 135, 70))
+        c.polygon([(620, y), (668, y), (644, y + 12)], (232, 178, 110))
 
 
 def main():
-    img = Image.new("RGB", (W, H), SKY_TOP)
-    draw = ImageDraw.Draw(img)
-    background(draw)
-    umbrella(draw)
-    beach_props(draw)
-    snowman(draw)
-    cart(draw)
-    # soft vignette for a finished look
-    vignette = Image.new("L", (W, H), 0)
-    vd = ImageDraw.Draw(vignette)
-    vd.ellipse([-W * 0.15, -H * 0.15, W * 1.15, H * 1.15], fill=255)
-    vignette = vignette.filter(ImageFilter.GaussianBlur(120 * SS))
-    dark = Image.new("RGB", (W, H), (30, 60, 90))
-    img = Image.composite(img, Image.blend(img, dark, 0.18), vignette)
-    img = img.resize((1024, 1024), Image.LANCZOS)
+    c = Canvas(W, H, SKY_TOP)
+    background(c)
+    umbrella(c)
+    beach_props(c)
+    snowman(c)
+    cart(c)
 
-    out = "/output/entry.png"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     try:
-        os.makedirs("/output", exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
     except OSError:
-        out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "output", "entry.png")
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-    img.save(out, "PNG", optimize=True)
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "output")
+        os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, "entry.png")
+    write_png(out, c)
     size = os.path.getsize(out)
-    print(f"wrote {out} 1024x1024  {size} bytes")
+    print(f"wrote {out}  1024x1024  {size} bytes")
     assert size <= 1048576, "entry.png exceeds 1 MiB"
 
 
